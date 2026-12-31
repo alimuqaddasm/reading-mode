@@ -42,8 +42,11 @@ async function gh(path, opts, raw, repo) {
   if (!r.ok) { const e = new Error(r.status === 401 ? 'GitHub refused the key. It may have expired or been revoked.' : r.status === 404 ? `Not found, or this key cannot open it: ${path}` : `GitHub answered ${r.status}.`); e.status = r.status; throw e; }
   return raw ? r.text() : r.json();
 }
-const cache = {};
-async function data(rel) { return cache[rel] || (cache[rel] = JSON.parse(await gh('reading/' + rel, null, true, DATA))); }
+const cache = {}, RAW = {}, DEPS = new Set(); // DEPS: the files the view on screen was made from
+async function data(rel) { DEPS.add(rel); if (cache[rel]) return cache[rel]; const t = await gh('reading/' + rel, null, true, DATA); RAW[rel] = t; return (cache[rel] = JSON.parse(t)); }
+/* the two audio lists joined */
+const readAudio = () => Promise.all([gh('audio/index.json', null, true, DATA).then(JSON.parse).catch(() => ({})), data('audio/index.json').catch(() => ({}))]).then(([a, b]) => Object.assign({}, a, b));
+function useNotes(j) { S.notes = JSON.parse(b64dec(j.content)); S.notes.notes = S.notes.notes || {}; S.notes.marks = S.notes.marks || {}; S.notesSha = j.sha; }
 
 /* ---------- state ---------- */
 const layersWhy = e => (e && e.status ? 'GitHub answered ' + e.status + ([401, 403, 404].includes(e.status) ? ', this key may not reach hub-notes' : '') : ((e && e.message) || 'unknown'));
@@ -57,15 +60,14 @@ async function load() {
   screen('loading');
   try {
     const fonts = document.fonts ? Promise.race([Promise.all(['21px Gulzar', '700 21px "Noto Nastaliq Urdu"', '21px Amiri', '21px Vazirmatn', '14px Geist', '600 14px Geist'].map(f => document.fonts.load(f, 'ابپ Aa1'))).catch(() => {}), new Promise(r => setTimeout(r, 3000))]) : null;
-    const [idx, aud, j] = await Promise.all([data('index.json'), Promise.all([gh('audio/index.json', null, true, DATA).then(JSON.parse).catch(() => ({})), data('audio/index.json').catch(() => ({}))]).then(([a, b]) => Object.assign({}, a, b)), gh('notes.json').catch(e => { if (e.status !== 404) throw e; return null; }), fonts]);
+    const [idx, aud, j] = await Promise.all([data('index.json'), readAudio(), gh('notes.json').catch(e => { if (e.status !== 404) throw e; return null; }), fonts]);
     S.index = idx; S.audio = aud || {};
-    if (j) { S.notes = JSON.parse(b64dec(j.content)); S.notesSha = j.sha; } else { S.notes = { notes: {}, marks: {} }; S.notesSha = null; }
-    S.notes.notes = S.notes.notes || {}; S.notes.marks = S.notes.marks || {};
+    if (j) useNotes(j); else { S.notes = { notes: {}, marks: {} }; S.notesSha = null; }
     S.layers = null; S.layersWhy = '';   // one retry; a failure is shown in the stamp, never hidden
     for (let i = 0; i < 2 && !S.layers; i++) {
-      try { if (i) await new Promise(r => setTimeout(r, 1200)); S.layers = EX44Badge.read(JSON.parse(b64dec((await gh('layers.json')).content))); } catch (e) { S.layersWhy = layersWhy(e); }
+      try { if (i) await new Promise(r => setTimeout(r, 1200)); const l = await gh('layers.json'); S.layers = EX44Badge.read(JSON.parse(b64dec(l.content))); FRESH.layers = l.sha; } catch (e) { S.layersWhy = layersWhy(e); }
     }
-    route();
+    await route(); watch();
   } catch (e) {
     if (e.status === 401 || e.status === 404) { setKey(''); connect(e.status === 404 ? 'This key cannot open hub-data and hub-notes. Make a key for those two repos (steps above) and paste it here.' : e.message); return; }
     $('#failmsg').textContent = e.message || String(e); screen('fail');
@@ -102,6 +104,93 @@ async function flush() {
 }
 addEventListener('beforeunload', e => { if (dirty || saving) { e.preventDefault(); e.returnValue = ''; } });
 
+/* ---------- whatever is new on GitHub shows by itself ----------
+   Once a minute, and at once when the internet or the tab comes back: comments and marks from other devices, lessons, audio
+   list, badges, and this page's own files. What is on screen is redrawn in place, at the same line; never under someone who
+   is typing, selecting or in an open box, where it waits for them to finish. */
+const FRESH = { head: '', view: false, page: false, layers: '', typed: 0, slow: 0, run: null, on: false, t1: 0, t2: 0, base: null, next: null };
+const FILES = ['./', 'style.css', 'kit/badge.js', 'app.js'];
+const pageFiles = mode => Promise.all(FILES.map(f => fetch(f, { cache: mode }).then(r => { if (!r.ok) throw new Error(f); return r.text(); }))).then(a => a.join('\n\u0000\n'));
+function watch() {
+  try { const p = JSON.parse(sessionStorage.getItem('rm.place')); sessionStorage.removeItem('rm.place'); if (p && p.h === location.hash) backTo(p); } catch (e) {}
+  if (FRESH.base === null) { FRESH.base = ''; pageFiles('force-cache').then(t => { FRESH.base = t; }).catch(() => {}); } // the copy this tab is running
+  FRESH.slow = Date.now(); clearInterval(FRESH.t1); clearInterval(FRESH.t2); FRESH.t1 = setInterval(freshen, 60000); FRESH.t2 = setInterval(showFresh, 5000);
+}
+function freshen() { return FRESH.run || (FRESH.run = freshen1().catch(() => {}).finally(() => { FRESH.run = null; })); }
+async function freshen1() { // a failure here is silent: the next look comes in a minute
+  if (!S.index || !getKey()) return;
+  const slow = Date.now() - FRESH.slow > 290000;
+  if (slow) { FRESH.slow = Date.now(); await freshBadges().catch(() => {}); }
+  if (slow || FRESH.next) await freshPage().catch(() => {});
+  await freshNotes().catch(() => {});
+  await freshLessons();
+  showFresh();
+}
+async function freshNotes() {
+  const hold = () => dirty || saving || busy() || !S.index; // unsaved words always win; look again in a minute
+  if (hold()) return;
+  const j = await gh('notes.json'); if (hold() || j.sha === S.notesSha) return;
+  useNotes(j);
+  if (inLesson()) { const p = place(); annotateAll(); backTo(p); } else FRESH.view = true;
+}
+async function freshBadges() {
+  const l = await gh('layers.json'); if (l.sha === FRESH.layers) return;
+  S.layers = EX44Badge.read(JSON.parse(b64dec(l.content))); FRESH.layers = l.sha; S.layersWhy = ''; if (!inLesson()) FRESH.view = true;
+}
+async function freshLessons() {
+  const r = await fetch(`https://api.github.com/repos/${OWNER}/${DATA}/commits/main`, { cache: 'no-cache', headers: { Authorization: 'Bearer ' + getKey(), Accept: 'application/vnd.github.sha', 'X-GitHub-Api-Version': '2022-11-28' } });
+  if (!r.ok) return; const h = (await r.text()).trim(); if (h === FRESH.head) return;
+  const at = location.hash, idx = S.index, got = {};
+  for (const rel of new Set(['index.json', 'audio/index.json', ...DEPS])) {
+    try { const t = await gh('reading/' + rel, null, true, DATA); if (t !== RAW[rel]) got[rel] = [t, JSON.parse(t)]; }
+    catch (e) { if (e.status !== 404 || rel === 'index.json') throw e; } // the hub is being rebuilt or GitHub is away: keep what is shown, try again
+  }
+  let aud = null; try { aud = JSON.parse(await gh('audio/index.json', null, true, DATA)); } catch (e) { if (e.status !== 404) throw e; }
+  if (S.index !== idx || !getKey()) return; // the key was removed meanwhile
+  for (const rel of Object.keys(cache)) if (!DEPS.has(rel) && !/^(audio\/)?index\.json$/.test(rel)) { delete cache[rel]; delete RAW[rel]; } // read again when next opened
+  for (const [rel, [t, v]] of Object.entries(got)) { RAW[rel] = t; cache[rel] = v; }
+  if (got['index.json']) S.index = cache['index.json'];
+  const key = inLesson() && S.cur.key, had = key && S.audio[key]; if (aud) S.audio = Object.assign({}, aud, cache['audio/index.json']);
+  if (AU.urlKey && !(AU.el && !AU.el.paused)) AU.urlKey = null; // read the audio again at the next Listen
+  if (Object.keys(got).length || (key && S.audio[key] !== had)) FRESH.view = true;
+  if (location.hash === at) FRESH.head = h; // moved on while looking: look once more
+}
+async function freshPage() { // a new version of this page counts only when two looks in a row agree, so a half-published one is never taken
+  if (!FRESH.base) return; const t = await pageFiles('no-cache');
+  if (t === FRESH.base) FRESH.next = null; else if (t === FRESH.next) FRESH.page = true; else FRESH.next = t;
+}
+const inLesson = () => !!(S.cur && $('.desk')); // S.cur stays set after leaving a lesson
+function busy() {
+  const a = document.activeElement, sel = getSelection(), ago = Date.now() - FRESH.typed;
+  return ago < 1500 || !!(a && a.matches('textarea, input:not([type=range])') && ago < 300000) || (sel && !sel.isCollapsed) || !$('#selbar').hidden || !!$('.over, #drawer');
+}
+function place() {
+  const tb = $('#top'), lim = tb && getComputedStyle(tb).position !== 'static' ? tb.getBoundingClientRect().bottom : 0;
+  for (const r of $$('.row[data-b]')) { const t = r.getBoundingClientRect(); if (t.bottom > lim) return { h: location.hash, b: r.dataset.b, off: t.top, y: scrollY }; }
+  return { h: location.hash, y: scrollY };
+}
+function backTo(p) {
+  const f = () => { const r = p.b && document.getElementById('r-' + p.b); if (r) scrollBy(0, r.getBoundingClientRect().top - p.off); else scrollTo(0, p.y); };
+  f(); requestAnimationFrame(f);
+}
+async function showFresh() {
+  if (!S.index || FRESH.on || $('#app').hidden || busy()) return;
+  FRESH.on = true;
+  try {
+    if (FRESH.page && !dirty && !saving && !(AU.el && !AU.el.paused) && !AU.ctl) {
+      const last = +sessionStorage.getItem('rm.pageAt') || 0;
+      if (Date.now() - last > 600000) { savePos(); sessionStorage.setItem('rm.pageAt', Date.now()); sessionStorage.setItem('rm.place', JSON.stringify(place())); location.reload(); return; }
+    }
+    if (!FRESH.view) return;
+    FRESH.view = false; const p = place(); await route(true); backTo(p);
+  } catch (e) {} finally { FRESH.on = false; }
+}
+document.addEventListener('input', () => { FRESH.typed = Date.now(); }, true);
+document.addEventListener('focusin', e => { if (e.target.matches('textarea, input')) FRESH.typed = Date.now(); });
+document.addEventListener('focusout', () => setTimeout(showFresh, 1600));
+addEventListener('online', () => freshen());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) freshen(); });
+
 /* ---------- routing ---------- */
 function parse() {
   const [p, q] = decodeURIComponent(location.hash.slice(1)).split('?');
@@ -117,13 +206,14 @@ function sameLesson(key, q) {
   if (t) { t.scrollIntoView({ block: 'start' }); focusRow(t); } else scrollTo(0, 0);
   return true;
 }
-async function route() {
-  if (!S.index) return;
+async function route(soft) { // soft === true: the same view again with newer files (hashchange passes an event)
+  if (!S.index) return; soft = soft === true; const was = soft && S.cur; DEPS.clear();
   const g = ++routeGen, live = () => g === routeGen;
   let seg = [], q = new URLSearchParams();
   try { ({ seg, q } = parse()); } catch (e) { location.hash = ''; return; }
-  closeDrawer(); $$('.over').forEach(o => o.parentNode.removeChild(o)); $('#selbar').hidden = true; selCtx = null;
+  closeDrawer(); $$('.over').forEach(o => o.parentNode.removeChild(o)); $('#selbar').hidden = true; selCtx = null; if (!soft) FRESH.view = false;
   const view = $('#view'); screen('app');
+  const show = L => { if (was && was.key === L.key) { Object.assign(L, { tab: was.tab, tab0: was.tab0, block: null, ans: null, keep: true }); lessonView(L); L.keep = false; } else lessonView(L); };
   try {
     const course = S.index.courses.find(c => c.id === seg[0]), atlas = S.index.atlases.find(a => a.id === seg[0]);
     if (!seg.length) return library();
@@ -132,20 +222,20 @@ async function route() {
     if (course && seg[1] === 'papers') return await paperView(course, +seg[2], live);
     if (course && seg[2]) {
       const slug = /^\d+$/.test(seg[2]) ? 'S' + String(seg[2]).padStart(2, '0') : seg[2];
-      if (sameLesson(`${course.id}/B${seg[1]}/${slug}`, q)) return;
-      view.innerHTML = '<div class="loading">Loading</div>';
+      if (!soft && sameLesson(`${course.id}/B${seg[1]}/${slug}`, q)) return;
+      if (!soft) view.innerHTML = '<div class="loading">Loading</div>';
       const d = await data(`${course.id}/B${seg[1]}/${slug}.json`); if (!live()) return;
-      return lessonView({ d, key: `${course.id}/B${seg[1]}/${slug}`, course, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b'), ans: q.get('ans') });
+      return show({ d, key: `${course.id}/B${seg[1]}/${slug}`, course, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b'), ans: q.get('ans') });
     }
     if (atlas && !seg[1]) return atlasView(atlas, null);
     if (atlas && seg[1] === 'other') { const d = await data(`${atlas.id}/other.json`); if (!live()) return; return textView(d, [atlas.ur, 'Introduction and appendices'], [atlas.id]); }
     if (atlas && !seg[2]) return atlasView(atlas, +seg[1]);
     if (atlas && seg[2] === 'atlas') { const d = await data(`${atlas.id}/B${seg[1]}/atlas.json`); if (!live()) return; return textView(d, [atlas.ur, `B${seg[1]}`, 'Atlas text'], [atlas.id, seg[1]]); }
     if (atlas) {
-      if (sameLesson(`${atlas.id}/B${seg[1]}/${seg[2]}`, q)) return;
-      view.innerHTML = '<div class="loading">Loading</div>';
+      if (!soft && sameLesson(`${atlas.id}/B${seg[1]}/${seg[2]}`, q)) return;
+      if (!soft) view.innerHTML = '<div class="loading">Loading</div>';
       const d = await data(`${atlas.id}/B${seg[1]}/${seg[2]}.json`); if (!live()) return;
-      return lessonView({ d, key: `${atlas.id}/B${seg[1]}/${seg[2]}`, atlas, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b') });
+      return show({ d, key: `${atlas.id}/B${seg[1]}/${seg[2]}`, atlas, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b') });
     }
     library();
   } catch (e) {
@@ -213,14 +303,14 @@ function library() {
       <span class="pills">${last.notes ? `<span>${last.notes} editor notes</span>` : ''}${last.q ? `<span class="q">${last.q} open questions</span>` : ''}${last.tc ? `<span>${last.tc} teacher-only parts</span>` : ''}</span></a>`
     : `<div class="cont empty"><span class="k">Start reading</span><span class="t">ذکرِ منعم، باب ۱</span><a class="btn" href="#zm/1/1" style="align-self:flex-start">Open ZM B1 S1</a></div>`;
   h += `</section><section style="display:flex;flex-direction:column;gap:16px"><div class="shead"><h2>Courses</h2><span>Hub sabaq, class lessons, handouts, decks, papers</span></div><div class="grid">`;
-  for (const [id, ur, code] of ALL_COURSES) {
+  for (const [id, ur, code] of [...ALL_COURSES, ...S.index.courses.filter(c => !ALL_COURSES.some(x => x[0] === c.id)).map(c => [c.id, esc(c.ur || c.id), esc(c.code || '')])]) { // a new course shows without a change here
     const c = S.index.courses.find(x => x.id === id);
     if (c) h += `<a class="card" href="#${id}"><span style="display:flex;justify-content:space-between;align-items:center"><span class="t">${ur}</span><span class="code">${code}</span></span>
       <span class="m"><span>${c.babs.map(b => 'B' + b.n).join(', ')}</span><span>${c.babs.reduce((n, b) => n + b.sabaq.length, 0)} sabaq</span><span>${c.babs.reduce((n, b) => n + b.lessons.length, 0)} class lesson texts</span><span>${cnt(c, 'notes')} editor notes</span><span>${cnt(c, 'q')} open questions</span></span></a>`;
     else h += `<div class="card off"><span style="display:flex;justify-content:space-between;align-items:center"><span class="t">${ur}</span><span class="code">${code}</span></span><span class="m"><span>Not in Reading Mode yet</span></span></div>`;
   }
   h += `</div></section><section style="display:flex;flex-direction:column;gap:16px"><div class="shead"><h2>Atlases</h2><span>Each Fasl as an atlas lesson, colour-coded by scholar, with the original Persian beside it</span></div><div class="grid">`;
-  for (const [id, ur] of ALL_ATLASES) {
+  for (const [id, ur] of [...ALL_ATLASES, ...S.index.atlases.filter(a => !ALL_ATLASES.some(x => x[0] === a.id)).map(a => [a.id, esc(a.ur || a.id)])]) {
     const a = S.index.atlases.find(x => x.id === id);
     if (a) { const built = a.babs.reduce((n, b) => n + b.fasls.filter(f => f.parts.length).length, 0), all = a.babs.reduce((n, b) => n + b.fasls.length, 0);
       h += `<a class="card" href="#${id}"><span class="t">${ur}</span><span class="m"><span>${a.babs.map(b => 'B' + b.n).join(', ')}</span><span>${a.babs.length} Babs, every Nukta</span><span>${built ? built + ' of ' + all + ' Fasls built as lessons' : 'no Fasl lessons yet'}</span></span><span class="bar"><span style="width:${100 * built / all}%;background:var(--atlas)"></span></span></a>`; }
