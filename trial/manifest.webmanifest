@@ -1,0 +1,18 @@
+{
+  "id": "./",
+  "name": "Reading Mode Trial",
+  "short_name": "Reading Trial",
+  "description": "Your lessons, audio and notes, with or without internet.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "launch_handler": { "client_mode": "focus-existing" },
+  "background_color": "#eef0ec",
+  "theme_color": "#eef0ec",
+  "lang": "en",
+  "icons": [
+    { "src": "icons/192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/512-full.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

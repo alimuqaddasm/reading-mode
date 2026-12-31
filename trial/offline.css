@@ -1,0 +1,16 @@
+/* Reading Mode, offline trial: the few parts the present Reading Mode does not have */
+button.save{border:0;background:transparent;cursor:pointer;min-height:32px;padding:0 6px;text-align:start}
+button.save:hover{text-decoration:underline}
+button.save.wait{color:var(--gold-ink);font-weight:600}
+.trial{font:600 11px/1.6 var(--ui);background:var(--gold-w);color:var(--gold-ink);border-radius:8px;padding:0 7px;margin-inline-start:8px}
+.over .pn.offl{width:min(520px,100%);direction:ltr;text-align:left;font-family:var(--ui);outline:0;padding:22px 26px 24px}
+.offl .oh{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.over .pn.offl h2{text-align:left}
+.offl .big{font-size:21px;font-weight:650;margin:18px 0 10px;line-height:1.35}
+.offl .big.ok{color:var(--accent)}
+.offl progress{width:100%;height:10px;accent-color:var(--accent-2)}
+.offl dl{display:grid;grid-template-columns:auto 1fr;gap:9px 22px;margin:14px 0 18px;font-size:14px}
+.offl dt{color:var(--soft)} .offl dd{margin:0;font-variant-numeric:tabular-nums}
+.offl .om{font-size:13.5px;line-height:1.55;color:var(--gold-ink);background:var(--gold-w);border-radius:10px;padding:10px 13px;margin:0 0 16px}
+.offl .ob{display:flex;flex-wrap:wrap;gap:8px}
+.offl .btn.pri{background:var(--accent);color:var(--paper);border-color:var(--accent)}
