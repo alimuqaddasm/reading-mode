@@ -45,17 +45,24 @@ async function gh(path, opts, raw, repo) {
   return raw ? r.text() : r.json();
 }
 const cache = {};
-async function data(rel) { return cache[rel] || (cache[rel] = JSON.parse(await (await local('reading/' + rel)).text())); }
+const DEPS = new Set(); // the files the view on screen was made from
+const shaOf = p => NET.tree[p] && NET.tree[p].sha;
+async function data(rel) {
+  DEPS.add(rel); if (cache[rel]) return cache[rel];
+  const p = 'reading/' + rel, v = shaOf(p), d = JSON.parse(await (await local(p)).text());
+  if (shaOf(p) === v) cache[rel] = d; // a newer version may have been listed while this one was read
+  return d;
+}
 
 /* ---------- OFFLINE: files kept on this computer ----------
    NET.tree is GitHub's list of files (path, version, size); NET.have says which version of each is here. A file whose
    version matches is never asked for again. With no internet the version that is here is shown. */
-const NET = { tree: {}, have: new Map(), full: false, on: null, keyBad: '', checked: 0, ready: false };
+const NET = { tree: {}, have: new Map(), full: false, on: null, keyBad: '', checked: 0, ready: false, head: '' };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const ghRepo = p => `https://api.github.com/repos/${OWNER}/${DATA}/` + p;
-async function ghFetch(url, ms, signal) {
+async function ghFetch(url, ms, signal, accept) {
   let r; const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
-  try { r = await fetch(url, { cache: 'no-cache', signal: sig, headers: { Authorization: 'Bearer ' + getKey(), Accept: 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28' } }); }
+  try { r = await fetch(url, { cache: 'no-cache', signal: sig, headers: { Authorization: 'Bearer ' + getKey(), Accept: accept || 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28' } }); }
   catch (e) { if (signal && signal.aborted) throw e; const er = new Error('GitHub could not be reached. Check your connection.'); er.status = 0; throw er; }
   if (!r.ok) { const e = new Error(r.status === 401 ? 'GitHub refused the key. It may have expired or been revoked.' : `GitHub answered ${r.status}.`); e.status = r.status; e.wait = +r.headers.get('retry-after') || (r.headers.get('x-ratelimit-remaining') === '0' ? Math.max(5, +r.headers.get('x-ratelimit-reset') - Date.now() / 1000) : 0); throw e; }
   return r;
@@ -82,15 +89,23 @@ async function local(path, signal) {
     throw e;
   }
 }
+function netFail(e) { if (e.status === 401 || e.status === 404) NET.keyBad = e.status === 404 ? 'This key cannot open hub-data and hub-notes.' : e.message; else if (!e.status) NET.on = false; showState(); }
+/* one tiny question (which commit is newest?), cheap enough to ask every minute; the full list is read only when it changed */
+async function lookForNew() {
+  let h; try { h = (await (await ghFetch(ghRepo('commits/main'), 15000, null, 'application/vnd.github.sha')).text()).trim(); } catch (e) { netFail(e); throw e; }
+  NET.on = true; NET.keyBad = '';
+  if (h === NET.head) { NET.checked = Date.now(); return; }
+  if (await refreshTree()) NET.head = h;
+}
 async function refreshTree() {
-  let j; try { j = await (await ghFetch(ghRepo('git/trees/main?recursive=1'), 15000)).json(); }
-  catch (e) { if (e.status === 401 || e.status === 404) NET.keyBad = e.status === 404 ? 'This key cannot open hub-data and hub-notes.' : e.message; else if (!e.status) NET.on = false; showState(); throw e; }
+  let j; try { j = await (await ghFetch(ghRepo('git/trees/main?recursive=1'), 30000)).json(); }
+  catch (e) { netFail(e); throw e; }
   NET.on = true; NET.keyBad = '';
   if (j.truncated || !j.tree) return;
   const t = {}; for (const f of j.tree) if (f.type === 'blob' && /^(reading|audio)\//.test(f.path)) t[f.path] = { sha: f.sha, size: f.size };
   if (!t['reading/index.json']) return; // the hub is being rebuilt; keep the last good list
-  for (const p of Object.keys(t)) if (/^reading\//.test(p) && NET.tree[p] && NET.tree[p].sha !== t[p].sha) delete cache[p.slice(8)];
-  NET.tree = t; NET.checked = Date.now(); await RMO.put('tree', { t, at: NET.checked }).catch(() => {}); showState();
+  if (Object.keys(NET.tree).length) for (const p of new Set([...Object.keys(t), ...Object.keys(NET.tree)])) if (shaOf(p) !== (t[p] && t[p].sha)) { FRESH.changed.add(p); delete cache[p.slice(8)]; }
+  NET.tree = t; NET.checked = Date.now(); await RMO.put('tree', { t, at: NET.checked }).catch(() => {}); showState(); return true;
 }
 
 
@@ -107,10 +122,11 @@ async function boot() { // OFFLINE: everything this computer already holds, befo
   const [have, tree, st, full, layers] = await Promise.all([RMO.have(), RMO.get('tree'), RMO.get('notes'), RMO.get('full'), RMO.get('layers')]);
   NET.have = have; NET.full = !!full; if (tree) { NET.tree = tree.t; NET.checked = tree.at; }
   if (st) { S.notes = RMO.tidy(st.mine); S.base = st.base || null; S.sent = st.sent || null; S.at = st.at || 0; }
-  if (layers) try { S.layers = EX44Badge.read(JSON.parse(layers)); } catch (e) {}
+  try { for (const [id, n] of Object.entries(JSON.parse(localStorage.getItem('rmt.draft')) || {})) { const h = S.notes.notes[id]; if (!h || (n.updated || '') > (h.updated || '')) S.notes.notes[id] = n; } } catch (e) {}
+  if (layers) try { S.layersText = layers; S.layers = EX44Badge.read(JSON.parse(layers)); } catch (e) {}
 }
 async function getLayers() {
-  try { const t = await gh('layers.json', null, true); S.layers = EX44Badge.read(JSON.parse(t)); S.layersWhy = ''; await RMO.put('layers', t).catch(() => {}); } catch (e) { if (!S.layers) S.layersWhy = layersWhy(e); }
+  try { const t = await gh('layers.json', null, true); if (t === S.layersText) return; if (S.layersText && !inLesson()) FRESH.view = true; S.layersText = t; S.layers = EX44Badge.read(JSON.parse(t)); S.layersWhy = ''; await RMO.put('layers', t).catch(() => {}); } catch (e) { if (!S.layers) S.layersWhy = layersWhy(e); }
 }
 async function readIndex() {
   const [idx, a, b] = await Promise.all([data('index.json'), local('audio/index.json').then(x => x.text()).then(JSON.parse).catch(() => ({})), data('audio/index.json').catch(() => ({}))]);
@@ -124,28 +140,78 @@ async function load() {
     const had = NET.have.has('reading/index.json');
     if (!getKey() && !had) { connect(); return; }
     let err = null;
-    const net = getKey() ? Promise.all([refreshTree().catch(e => { err = e; }), sync(), getLayers()]) : Promise.resolve();
+    const net = getKey() ? Promise.all([lookForNew().catch(e => { err = e; }), sync(), getLayers()]) : Promise.resolve();
     if (had) await Promise.race([net, wait(3000)]); else await net;
     if (err && !had) {
       if (err.status === 401 || err.status === 404) { connect(err.status === 404 ? 'This key cannot open hub-data and hub-notes. Make a key for those two repos (steps above) and paste it here.' : err.message); return; }
       throw err;
     }
     await Promise.all([readIndex(), fonts]);
-    NET.ready = true; route(); showState();
-    if (NET.full) net.then(() => download(true));
-    clearInterval(tick); tick = setInterval(() => { if (!document.hidden) freshen(); }, 60000);
+    NET.ready = true; await route(); showState();
+    try { const p = JSON.parse(sessionStorage.getItem('rmt.place')); sessionStorage.removeItem('rmt.place'); if (p && p.h === location.hash) backTo(p); } catch (e) {}
+    net.then(async () => { await takeIn(); if (NET.full) download(true); }).catch(() => {});
+    clearInterval(tick); tick = setInterval(freshen, 60000); clearInterval(FRESH.timer); FRESH.timer = setInterval(showFresh, 5000);
   } catch (e) { $('#failmsg').textContent = e.message || String(e); screen('fail'); }
 }
-/* back online, back in view, or once a minute: send what waits, and look for new lessons every ten minutes */
-async function freshen(now) {
-  if (!NET.ready || S.gone || !getKey()) return;
-  await sync();
-  if (now || NET.on === false || Date.now() - NET.checked > 600000) {
-    try { await refreshTree(); await readIndex(); await getLayers(); if (NET.full) await download(true); } catch (e) {}
-    showState();
-  }
+
+/* ---------- OFFLINE: whatever is new on GitHub shows by itself ----------
+   Once a minute, and at once when the internet or the window comes back: comments both ways, lessons, audio, badges, and
+   the page's own files. What is on screen is redrawn in place, at the same line; never under someone who is typing,
+   selecting or in an open box, where it waits for them to finish. */
+const FRESH = { changed: new Set(), view: false, page: false, timer: 0, typed: 0, slow: 0, reg: null, run: null };
+function freshen() { return FRESH.run || (FRESH.run = freshen1().catch(() => {}).finally(() => { FRESH.run = null; })); }
+async function freshen1() {
+  if (!NET.ready || S.gone) return;
+  const slow = Date.now() - FRESH.slow > 290000;
+  if (FRESH.reg && slow) FRESH.reg.update().catch(() => {});
+  if (slow) FRESH.slow = Date.now();
+  if (!getKey()) return;
+  await sync(); await lookForNew();
+  if (slow || FRESH.changed.size) await getLayers();
+  await takeIn(); showState();
+  if (NET.full) download(true); // not waited for: a long download must not hold up the next look
 }
-addEventListener('online', () => freshen(true));
+async function takeIn() { // the newest list is in; is anything on screen older than it?
+  const ch = [...FRESH.changed]; if (!ch.length) { showFresh(); return; }
+  const key = inLesson() && S.cur.key, had = key && S.audio[key], idx = ch.some(p => /^(reading|audio)\/(audio\/)?index\.json$/.test(p));
+  if (idx) await readIndex();
+  ch.forEach(p => FRESH.changed.delete(p));
+  if (AU.urlKey && AU.cachedMap && ch.some(p => p === S.audio[AU.urlKey] || p === AU.cachedMap.src)) AU.urlKey = null; // read the new audio at the next Listen
+  if (ch.some(p => DEPS.has(p.slice(8))) || (idx && !inLesson()) || (key && S.audio[key] !== had)) FRESH.view = true;
+  showFresh();
+}
+const inLesson = () => !!(S.cur && $('.desk')); // S.cur stays set after leaving a lesson
+function busy() {
+  const a = document.activeElement, sel = getSelection();
+  return !!(a && a.matches('textarea, input:not([type=range])') && Date.now() - FRESH.typed < 300000) || (sel && !sel.isCollapsed) || !$('#selbar').hidden || !!$('.over:not(#offl), #drawer');
+}
+function place() {
+  const tb = $('#top'), lim = tb && getComputedStyle(tb).position !== 'static' ? tb.getBoundingClientRect().bottom : 0;
+  for (const r of $$('.row[data-b]')) { const t = r.getBoundingClientRect(); if (t.bottom > lim) return { h: location.hash, b: r.dataset.b, off: t.top, y: scrollY }; }
+  return { h: location.hash, y: scrollY };
+}
+function backTo(p) {
+  const f = () => { const r = p.b && document.getElementById('r-' + p.b); if (r) scrollBy(0, r.getBoundingClientRect().top - p.off); else scrollTo(0, p.y); };
+  f(); requestAnimationFrame(f);
+}
+async function showFresh() {
+  if (S.gone || !NET.ready || FRESH.on || $('#app').hidden || busy()) return;
+  FRESH.on = true;
+  try {
+    if (FRESH.page && !DL.on && !(AU.el && !AU.el.paused)) { // a newer version of the page itself is ready
+      await persist(); if (S.disk || busy()) return; savePos(); sessionStorage.setItem('rmt.place', JSON.stringify(place())); location.reload(); return;
+    }
+    if (!FRESH.view) return;
+    const h = location.hash; for (const d of [...DEPS]) if (!cache[d] && shaOf('reading/' + d)) await data(d); // all here first, so the view never goes blank
+    if (busy() || location.hash !== h) return;
+    FRESH.view = false; const p = place(), panel = $('#offl'); if (panel) panel.remove();
+    await route(true); backTo(p); if (panel) { document.body.append(panel); drawPanel(); }
+  } catch (e) {} finally { FRESH.on = false; }
+}
+document.addEventListener('input', () => { FRESH.typed = Date.now(); }, true);
+document.addEventListener('focusin', () => { FRESH.typed = Date.now(); });
+document.addEventListener('focusout', () => setTimeout(showFresh, 400));
+addEventListener('online', () => { FRESH.slow = 0; freshen(); });
 addEventListener('offline', () => { NET.on = false; showState(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) freshen(); });
 function connect(msg) { screen('connect'); $('#keyback').hidden = !NET.ready; $('#keyerr').hidden = !msg; $('#keyerr').textContent = msg || ''; }
@@ -158,9 +224,14 @@ $('#keyback').addEventListener('click', () => { screen('app'); });
 /* OFFLINE: every change is written to this computer at once (persist). sync() then reads GitHub's copy, joins the two
    (RMO.merge3) and sends the result; it is repeated until nothing here differs from GitHub. */
 let saveT = 0, syncing = null; S.base = null; S.sent = null; S.at = 0; S.stuck = '';
+/* The browser's store answers a moment later, so a window closed right after a keystroke could lose it. The comments being
+   written are therefore also put, at once, in a small second place (rmt.draft), which is emptied when the store has them. */
+let DRAFT = {}, writes = 0;
+function draft(id) { DRAFT[id] = S.notes.notes[id]; try { localStorage.setItem('rmt.draft', JSON.stringify(DRAFT)); } catch (e) {} }
 function persist() {
   if (S.gone) return Promise.resolve();
-  return RMO.put('notes', { mine: S.notes, base: S.base, sent: S.sent, at: S.at }).then(() => { S.disk = ''; }, e => { S.disk = 'Not saved: this computer has no room'; showState(); });
+  const w = ++writes;
+  return RMO.put('notes', { mine: S.notes, base: S.base, sent: S.sent, at: S.at }).then(() => { S.disk = ''; if (w === writes) { DRAFT = {}; try { localStorage.removeItem('rmt.draft'); } catch (e) {} } }, e => { S.disk = 'Not saved: this computer has no room'; showState(); });
 }
 function queueSave() { persist(); showState(); clearTimeout(saveT); saveT = setTimeout(sync, 1500); }
 const waiting = () => RMO.pending(S.base, S.notes);
@@ -173,11 +244,12 @@ async function sync1() {
       const text = !j ? '{}' : j.content ? b64dec(j.content) : await gh('notes.json', null, true), theirs = RMO.tidy(JSON.parse(text));
       if (S.gone) return;
       const m = RMO.merge3(S.base, S.notes, theirs, S.sent);
+      const news = RMO.pending(S.notes, m.notes) > 0; if (news && !inLesson()) FRESH.view = true;
       S.notes = m.notes; S.base = theirs; S.sent = null; NET.on = true; S.stuck = '';
       const f = document.activeElement; if (f && f.matches('textarea[data-act=text]')) { const n = S.notes.notes[f.closest('.mcard').dataset.n]; if (n && n.text !== f.value) f.value = n.text; }
       if (m.clashes.length) toast('A comment was changed in two places. Both versions are kept.');
-      if (!waiting()) { S.at = Date.now(); await persist(); annotateAll(); return; }
-      const body = JSON.stringify(S.notes, null, 1); S.sent = JSON.parse(body); await persist(); annotateAll(); showState('Sending');
+      if (!waiting()) { S.at = Date.now(); await persist(); if (news) annotateAll(); return; }
+      const body = JSON.stringify(S.notes, null, 1); S.sent = JSON.parse(body); await persist(); if (news) annotateAll(); showState('Sending');
       try {
         await gh('notes.json', { method: 'PUT', headers: { Authorization: 'Bearer ' + getKey(), Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'Reading Mode: notes and marks', content: b64enc(body + '\n'), sha: j ? j.sha : undefined, branch: 'main' }) });
       } catch (e) { if (e.status === 409 || e.status === 422) { await wait(300 + Math.random() * 700); continue; } throw e; }
@@ -214,9 +286,9 @@ function tally() {
   o.all = o.text[1] > 0 && Object.entries(NET.tree).every(([p, f]) => NET.have.get(p) === f.sha); return o;
 }
 async function download(quiet) {
-  if (DL.on || S.gone) return; DL.on = true; DL.msg = ''; const ctl = DL.stop = new AbortController();
+  if (DL.on || S.gone || (quiet && DL.held)) return; DL.on = true; DL.held = false; DL.msg = ''; const ctl = DL.stop = new AbortController();
   try {
-    if (!quiet) { await navigator.storage.persist().catch(() => {}); NET.full = true; await RMO.put('full', true); await refreshTree(); await readIndex(); }
+    if (!quiet) { await navigator.storage.persist().catch(() => {}); NET.full = true; await RMO.put('full', true); await refreshTree(); await takeIn(); }
     const rank = p => p === 'reading/index.json' ? 0 : /^audio\/.*\.mp4$/.test(p) ? 2 : 1;
     const list = Object.keys(NET.tree).filter(p => NET.have.get(p) !== NET.tree[p].sha).sort((a, b) => rank(a) - rank(b));
     const est = await navigator.storage.estimate().catch(() => null), need = list.reduce((s, p) => s + NET.tree[p].size, 0);
@@ -226,6 +298,7 @@ async function download(quiet) {
       for (let p; (p = list.shift());) for (let k = 0; ; k++) {
         const at = Math.max(Date.now(), slot, hold); slot = at + 90; await wait(at - Date.now()); // about 11 a second, under GitHub's limit
         if (ctl.signal.aborted) return;
+        if (!NET.tree[p]) break; // taken off GitHub meanwhile
         try { await fetchFile(p, ctl.signal); DL.done++; if (DL.done % 10 === 0 || rank(p) === 2) drawPanel(); break; }
         catch (e) {
           if (ctl.signal.aborted) return;
@@ -268,14 +341,14 @@ function drawPanel() {
     ${n ? '<button type="button" class="btn" id="oSend">Send now</button>' : ''}${S.prompt ? '<button type="button" class="btn" id="oInst">Install the app</button>' : ''}<button type="button" class="btn" id="oKey">Change key</button>
     <button type="button" class="btn" id="oWipe">${wipeT > Date.now() ? 'Sure? Press again' : 'Remove key and lessons'}</button></div>`;
   const on = (id, f) => { const b = $('#' + id, box); if (b) b.onclick = f; };
-  on('oGet', () => download()); on('oStop', () => DL.stop.abort()); on('oSend', async () => { await sync(); if (waiting()) toast('Still waiting. It is safe on this computer.'); });
+  on('oGet', () => download()); on('oStop', () => { DL.held = true; DL.stop.abort(); }); on('oSend', async () => { await sync(); if (waiting()) toast('Still waiting. It is safe on this computer.'); });
   on('oInst', async () => { const p = S.prompt; S.prompt = null; await p.prompt(); drawPanel(); });
   on('oKey', () => { $('#offl').remove(); connect(); });
   on('oWipe', async () => {
     if (waiting()) { toast('Some comments are not sent yet. Send them first.'); return; }
     if (DL.on) { toast('Stop the download first.'); return; }
     if (wipeT < Date.now()) { wipeT = Date.now() + 4000; drawPanel(); setTimeout(drawPanel, 4100); return; }
-    S.gone = true; clearInterval(tick); clearTimeout(saveT); closePlayer(); await RMO.clear(); setKey(''); location.hash = ''; location.reload();
+    S.gone = true; clearInterval(tick); clearInterval(FRESH.timer); clearTimeout(saveT); closePlayer(); await RMO.clear(); localStorage.removeItem('rmt.draft'); setKey(''); location.hash = ''; location.reload();
   });
   if (had && $('#' + had, box)) $('#' + had, box).focus();
 }
@@ -297,13 +370,14 @@ function sameLesson(key, q) {
   if (t) { t.scrollIntoView({ block: 'start' }); focusRow(t); } else scrollTo(0, 0);
   return true;
 }
-async function route() {
-  if (!S.index) return;
+async function route(soft) { // soft === true: the same view again with newer files (hashchange passes an event)
+  if (!S.index) return; soft = soft === true; const was = soft && S.cur; DEPS.clear();
   const g = ++routeGen, live = () => g === routeGen;
   let seg = [], q = new URLSearchParams();
   try { ({ seg, q } = parse()); } catch (e) { location.hash = ''; return; }
-  closeDrawer(); $$('.over').forEach(o => o.parentNode.removeChild(o)); $('#selbar').hidden = true; selCtx = null;
+  closeDrawer(); $$('.over').forEach(o => o.parentNode.removeChild(o)); $('#selbar').hidden = true; selCtx = null; if (!soft) FRESH.view = false;
   const view = $('#view'); screen('app');
+  const show = L => { if (was && was.key === L.key) { Object.assign(L, { tab: was.tab, tab0: was.tab0, block: null, ans: null, keep: true }); lessonView(L); L.keep = false; } else lessonView(L); };
   try {
     const course = S.index.courses.find(c => c.id === seg[0]), atlas = S.index.atlases.find(a => a.id === seg[0]);
     if (!seg.length) return library();
@@ -312,20 +386,20 @@ async function route() {
     if (course && seg[1] === 'papers') return await paperView(course, +seg[2], live);
     if (course && seg[2]) {
       const slug = /^\d+$/.test(seg[2]) ? 'S' + String(seg[2]).padStart(2, '0') : seg[2];
-      if (sameLesson(`${course.id}/B${seg[1]}/${slug}`, q)) return;
-      view.innerHTML = '<div class="loading">Loading</div>';
+      if (!soft && sameLesson(`${course.id}/B${seg[1]}/${slug}`, q)) return;
+      if (!soft) view.innerHTML = '<div class="loading">Loading</div>';
       const d = await data(`${course.id}/B${seg[1]}/${slug}.json`); if (!live()) return;
-      return lessonView({ d, key: `${course.id}/B${seg[1]}/${slug}`, course, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b'), ans: q.get('ans') });
+      return show({ d, key: `${course.id}/B${seg[1]}/${slug}`, course, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b'), ans: q.get('ans') });
     }
     if (atlas && !seg[1]) return atlasView(atlas, null);
     if (atlas && seg[1] === 'other') { const d = await data(`${atlas.id}/other.json`); if (!live()) return; return textView(d, [atlas.ur, 'Introduction and appendices'], [atlas.id]); }
     if (atlas && !seg[2]) return atlasView(atlas, +seg[1]);
     if (atlas && seg[2] === 'atlas') { const d = await data(`${atlas.id}/B${seg[1]}/atlas.json`); if (!live()) return; return textView(d, [atlas.ur, `B${seg[1]}`, 'Atlas text'], [atlas.id, seg[1]]); }
     if (atlas) {
-      if (sameLesson(`${atlas.id}/B${seg[1]}/${seg[2]}`, q)) return;
-      view.innerHTML = '<div class="loading">Loading</div>';
+      if (!soft && sameLesson(`${atlas.id}/B${seg[1]}/${seg[2]}`, q)) return;
+      if (!soft) view.innerHTML = '<div class="loading">Loading</div>';
       const d = await data(`${atlas.id}/B${seg[1]}/${seg[2]}.json`); if (!live()) return;
-      return lessonView({ d, key: `${atlas.id}/B${seg[1]}/${seg[2]}`, atlas, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b') });
+      return show({ d, key: `${atlas.id}/B${seg[1]}/${seg[2]}`, atlas, bab: +seg[1], tab: q.get('t') || 'tc', block: q.get('b') });
     }
     library();
   } catch (e) {
@@ -391,14 +465,14 @@ function library() {
       <span class="pills">${last.notes ? `<span>${last.notes} editor notes</span>` : ''}${last.q ? `<span class="q">${last.q} open questions</span>` : ''}${last.tc ? `<span>${last.tc} teacher-only parts</span>` : ''}</span></a>`
     : `<div class="cont empty"><span class="k">Start reading</span><span class="t">ذکرِ منعم، باب ۱</span><a class="btn" href="#zm/1/1" style="align-self:flex-start">Open ZM B1 S1</a></div>`;
   h += `</section><section style="display:flex;flex-direction:column;gap:16px"><div class="shead"><h2>Courses</h2><span>Hub sabaq, class lessons, handouts, decks, papers</span></div><div class="grid">`;
-  for (const [id, ur, code] of ALL_COURSES) {
+  for (const [id, ur, code] of [...ALL_COURSES, ...S.index.courses.filter(c => !ALL_COURSES.some(x => x[0] === c.id)).map(c => [c.id, esc(c.ur || c.id), esc(c.code || '')])]) { // OFFLINE: a new course shows without a change here
     const c = S.index.courses.find(x => x.id === id);
     if (c) h += `<a class="card" href="#${id}"><span style="display:flex;justify-content:space-between;align-items:center"><span class="t">${ur}</span><span class="code">${code}</span></span>
       <span class="m"><span>${c.babs.map(b => 'B' + b.n).join(', ')}</span><span>${c.babs.reduce((n, b) => n + b.sabaq.length, 0)} sabaq</span><span>${c.babs.reduce((n, b) => n + b.lessons.length, 0)} class lesson texts</span><span>${cnt(c, 'notes')} editor notes</span><span>${cnt(c, 'q')} open questions</span></span></a>`;
     else h += `<div class="card off"><span style="display:flex;justify-content:space-between;align-items:center"><span class="t">${ur}</span><span class="code">${code}</span></span><span class="m"><span>Not in Reading Mode yet</span></span></div>`;
   }
   h += `</div></section><section style="display:flex;flex-direction:column;gap:16px"><div class="shead"><h2>Atlases</h2><span>Each Fasl as an atlas lesson, colour-coded by scholar, with the original Persian beside it</span></div><div class="grid">`;
-  for (const [id, ur] of ALL_ATLASES) {
+  for (const [id, ur] of [...ALL_ATLASES, ...S.index.atlases.filter(a => !ALL_ATLASES.some(x => x[0] === a.id)).map(a => [a.id, esc(a.ur || a.id)])]) {
     const a = S.index.atlases.find(x => x.id === id);
     if (a) { const built = a.babs.reduce((n, b) => n + b.fasls.filter(f => f.parts.length).length, 0), all = a.babs.reduce((n, b) => n + b.fasls.length, 0);
       h += `<a class="card" href="#${id}"><span class="t">${ur}</span><span class="m"><span>${a.babs.map(b => 'B' + b.n).join(', ')}</span><span>${a.babs.length} Babs, every Nukta</span><span>${built ? built + ' of ' + all + ' Fasls built as lessons' : 'no Fasl lessons yet'}</span></span><span class="bar"><span style="width:${100 * built / all}%;background:var(--atlas)"></span></span></a>`; }
@@ -1018,7 +1092,7 @@ document.addEventListener('click', e => {
     const card = act.closest('.mcard.mine'); if (!card) return; const id = card.dataset.n, n = S.notes.notes[id]; if (!n) return;
     if (a === 'tag') { const t = act.dataset.t, tags = new Set(n.tags || []); tags.has(t) ? tags.delete(t) : tags.add(t); n.tags = [...tags]; n.updated = new Date().toISOString(); queueSave(); annotateAll(n.block); return; }
     if (a === 'fold') { n.folded = !n.folded; n.updated = new Date().toISOString(); queueSave(); annotateAll(n.block); return; }
-    if (a === 'del') { if (ARMED[id] > Date.now()) { delete S.notes.notes[id]; delete ARMED[id]; queueSave(); annotateAll(n.block); } else { ARMED[id] = Date.now() + 3000; act.textContent = 'Sure? Press again'; setTimeout(() => { delete ARMED[id]; const c = $(`.mcard.mine[data-n="${id}"] .del`); if (c) c.textContent = 'Delete'; }, 3000); } return; }
+    if (a === 'del') { if (ARMED[id] > Date.now()) { delete S.notes.notes[id]; delete DRAFT[id]; delete ARMED[id]; queueSave(); annotateAll(n.block); } else { ARMED[id] = Date.now() + 3000; act.textContent = 'Sure? Press again'; setTimeout(() => { delete ARMED[id]; const c = $(`.mcard.mine[data-n="${id}"] .del`); if (c) c.textContent = 'Delete'; }, 3000); } return; }
     if (a === 'jump') { litNote(id); return; }
   }
   const lr = e.target.closest('.li[data-href]'); if (lr && !e.target.closest('a')) { location.hash = lr.dataset.href; return; }
@@ -1044,7 +1118,7 @@ document.addEventListener('keydown', e => { const l = e.target.closest && e.targ
 document.addEventListener('click', e => { const b = e.target.closest('.rail [data-list]'); if (b && S.cur) { closeDrawer(); listPanel(b.dataset.list); } });
 document.addEventListener('input', e => {
   const ta = e.target.closest('textarea[data-act=text]');
-  if (ta) { grow(ta); const id = ta.closest('.mcard').dataset.n; clearTimeout(typeT[id]); const n = S.notes.notes[id]; if (n && n.text !== ta.value) { n.text = ta.value; n.updated = new Date().toISOString(); persist(); typeT[id] = setTimeout(queueSave, 400); } return; }
+  if (ta) { grow(ta); const id = ta.closest('.mcard').dataset.n; clearTimeout(typeT[id]); const n = S.notes.notes[id]; if (n && n.text !== ta.value) { n.text = ta.value; n.updated = new Date().toISOString(); draft(id); persist(); typeT[id] = setTimeout(queueSave, 400); } return; }
   const mv = e.target.closest('input[data-act=movein]');
   if (mv) { const bid = mv.closest('.row').dataset.b, cur = S.cur, k = 'mv' + cur.key + bid; clearTimeout(typeT[k]); typeT[k] = setTimeout(() => setMark(bid, m => Object.assign(m, { move: mv.value.trim() }), cur), 250); }
 });
@@ -1236,8 +1310,12 @@ async function myNotes(live) {
 }
 
 /* OFFLINE: one window at a time holds the notes; the newest one wins and an older one steps aside */
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  const old = navigator.serviceWorker.controller; // none on the very first visit
+  navigator.serviceWorker.register('sw.js').then(r => { FRESH.reg = r; }).catch(() => {});
+  if (old) navigator.serviceWorker.addEventListener('controllerchange', () => { FRESH.page = true; showFresh(); });
+}
 $('#here').addEventListener('click', () => location.reload());
-navigator.locks.request('rmt-one-window', { steal: true }, () => new Promise(() => {})).catch(() => { S.gone = true; clearTimeout(saveT); clearInterval(tick); if (DL.stop) DL.stop.abort(); if (AU.key) closePlayer(); $$('.over').forEach(o => o.remove()); screen('moved'); });
+navigator.locks.request('rmt-one-window', { steal: true }, () => new Promise(() => {})).catch(() => { S.gone = true; clearTimeout(saveT); clearInterval(tick); clearInterval(FRESH.timer); if (DL.stop) DL.stop.abort(); if (AU.key) closePlayer(); $$('.over').forEach(o => o.remove()); screen('moved'); });
 load();
 })();
